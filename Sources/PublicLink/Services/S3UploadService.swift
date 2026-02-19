@@ -6,6 +6,9 @@ actor S3UploadService {
     private var client: AWSClient?
     private var s3: S3?
 
+    /// 10 MB parts for multipart upload
+    private let partSize = 10 * 1024 * 1024
+
     func configure(storage: S3Storage, user: S3User) {
         shutdown()
         client = AWSClient(
@@ -36,29 +39,49 @@ actor S3UploadService {
         guard let s3 else { throw S3ServiceError.notConfigured }
 
         let fileName = fileURL.lastPathComponent
-        let data: Data
+        let contentType = mimeType(for: fileURL)
+
+        // Get file size to decide upload strategy
+        let fileSize: UInt64
         do {
-            data = try Data(contentsOf: fileURL)
+            let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+            fileSize = attrs[.size] as? UInt64 ?? 0
         } catch {
             return UploadResult(fileName: fileName, publicURL: nil, success: false, error: "Cannot read file: \(error.localizedDescription)")
         }
 
-        let contentType = mimeType(for: fileURL)
-
-        let request = S3.PutObjectRequest(
-            acl: .publicRead,
-            body: .init(bytes: data),
-            bucket: bucketName,
-            contentType: contentType,
-            key: fileName
-        )
-
-        // Send progress updates
-        await MainActor.run { onProgress(0.5) }
-
         do {
-            _ = try await s3.putObject(request)
-            await MainActor.run { onProgress(1.0) }
+            if fileSize <= UInt64(partSize) {
+                // Small file: simple PutObject
+                let data = try Data(contentsOf: fileURL)
+                let request = S3.PutObjectRequest(
+                    acl: .publicRead,
+                    body: .init(bytes: data),
+                    bucket: bucketName,
+                    contentType: contentType,
+                    key: fileName
+                )
+                await MainActor.run { onProgress(0.5) }
+                _ = try await s3.putObject(request)
+                await MainActor.run { onProgress(1.0) }
+            } else {
+                // Large file: multipart upload streamed from disk
+                let request = S3.CreateMultipartUploadRequest(
+                    acl: .publicRead,
+                    bucket: bucketName,
+                    contentType: contentType,
+                    key: fileName
+                )
+                _ = try await s3.multipartUpload(
+                    request,
+                    partSize: partSize,
+                    filename: fileURL.path,
+                    concurrentUploads: 4,
+                    progress: { @Sendable progress in
+                        await MainActor.run { onProgress(progress) }
+                    }
+                )
+            }
 
             let publicURL = storage.publicURL(for: fileName)
             return UploadResult(fileName: fileName, publicURL: publicURL, success: true, error: nil)
